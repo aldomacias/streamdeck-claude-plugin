@@ -10,11 +10,13 @@ const MARK = NOTIFIER_NAME; // cómo reconocemos nuestras entradas en settings.j
 export function notifierScript(port: number): string {
 	return `#!/bin/sh
 # claude-deck-notify.sh — reenvía el JSON del hook de Claude Code al plugin de Stream Deck.
-# Generado por el plugin claude-deck. Nunca bloquea: timeout de 1 s y siempre sale con 0.
+# Generado por el plugin claude-deck. Nunca bloquea: envía en segundo plano y siempre sale con 0.
 PORT="\${CLAUDE_DECK_PORT:-${port}}"
 HINT="\${1:-}"
-PAYLOAD="$(cat 2>/dev/null)"
-[ -z "$PAYLOAD" ] && exit 0
+if [ "$HINT" != "ask" ]; then
+  PAYLOAD="$(cat 2>/dev/null)"
+  [ -z "$PAYLOAD" ] && exit 0
+fi
 # Dónde corre la sesión, para que la tecla te lleve a ella. Solo caracteres seguros para la URL.
 q() { printf %s "$1" | tr -cd 'A-Za-z0-9._:/-'; }
 TTY=""
@@ -29,8 +31,22 @@ if [ "$TERM_PROGRAM" = "Apple_Terminal" ]; then
   done
 fi
 QS="hint=$(q "$HINT")&entry=$(q "$CLAUDE_CODE_ENTRYPOINT")&bundle=$(q "$__CFBundleIdentifier")&term=$(q "$TERM_PROGRAM")&host=$(q "$CLAUDE_CODE_HOST_SESSION_ID")&iterm=$(q "$ITERM_SESSION_ID")&tty=$(q "$TTY")"
-curl -s -o /dev/null --max-time 1 -X POST "http://127.0.0.1:\${PORT}/event?\${QS}" \\
-  -H 'Content-Type: application/json' --data-binary "$PAYLOAD" >/dev/null 2>&1 || true
+if [ "$HINT" = "ask" ]; then
+  # Permiso: espera a que decidas en el deck. El diálogo de Claude Code sale a la vez y gana quien conteste
+  # antes. Sin plugin, o con la función apagada, no imprime nada y decides en Claude Code como siempre.
+  exec 3<&0
+  curl -sf --connect-timeout 1 --max-time 580 -X POST "http://127.0.0.1:\${PORT}/permission?\${QS}" \\
+    -H 'Content-Type: application/json' -H 'Expect:' --data-binary @- <&3 2>/dev/null &
+  C=$!
+  trap 'kill $C 2>/dev/null; exit 0' TERM INT HUP
+  wait $C
+  exit 0
+fi
+# Por stdin (sin límite de tamaño de argumentos) y en su propio grupo de procesos: con "claude -p", Claude
+# Code mata al salir los hooks que siguen vivos y se perdía el último evento.
+set -m 2>/dev/null
+printf '%s' "$PAYLOAD" | curl -s -o /dev/null --max-time 2 -X POST "http://127.0.0.1:\${PORT}/event?\${QS}" \\
+  -H 'Content-Type: application/json' -H 'Expect:' --data-binary @- >/dev/null 2>&1 &
 exit 0
 `;
 }
@@ -39,27 +55,38 @@ type HookHandler = { type: "command"; command: string; async?: boolean; timeout?
 type HookGroup = { matcher?: string; hooks: HookHandler[] };
 type Settings = { hooks?: Record<string, HookGroup[]>; [k: string]: unknown };
 
-function handler(script: string, arg = ""): HookHandler {
-	return { type: "command", command: arg ? `${script} ${arg}` : script, async: true, timeout: 5 };
+function handler(script: string, arg = "", async = true): HookHandler {
+	return { type: "command", command: arg ? `${script} ${arg}` : script, ...(async ? { async } : {}), timeout: 5 };
 }
 
 /** Eventos que alimentan el estado de la tecla. */
 export function desiredHooks(script: string): Record<string, HookGroup[]> {
 	const plain = (): HookGroup[] => [{ hooks: [handler(script)] }];
+	// Cierre de turno: síncrono (~20 ms). Con "claude -p" el proceso acaba antes de que arranque uno asíncrono.
+	const closing = (): HookGroup[] => [{ hooks: [handler(script, "", false)] }];
 	return {
 		SessionStart: plain(),
 		UserPromptSubmit: plain(),
 		PreToolUse: [{ matcher: "", hooks: [handler(script)] }],
 		PostToolUse: [{ matcher: "", hooks: [handler(script)] }],
-		PermissionRequest: [{ matcher: "", hooks: [handler(script)] }],
+		PostToolUseFailure: [{ matcher: "", hooks: [handler(script)] }],
+		PermissionDenied: [{ matcher: "", hooks: [handler(script)] }],
+		SubagentStart: plain(),
+		SubagentStop: plain(),
+		TaskCreated: plain(),
+		TaskCompleted: plain(),
+		// Claude Code ≥ 2.1.335; las versiones anteriores lo omiten con un aviso.
+		Interrupt: closing(),
+		// Síncrono: su salida es la decisión. No frena el diálogo, que aparece en paralelo.
+		PermissionRequest: [{ matcher: "", hooks: [{ ...handler(script, "ask", false), timeout: 600 }] }],
 		Notification: [
 			{ matcher: "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input", hooks: [handler(script, "needs_you")] },
 			{ matcher: "idle_prompt", hooks: [handler(script, "idle")] },
 		],
 		PreCompact: [{ matcher: "", hooks: [handler(script)] }],
 		PostCompact: plain(),
-		Stop: plain(),
-		StopFailure: plain(),
+		Stop: closing(),
+		StopFailure: closing(),
 		SessionEnd: [{ matcher: "", hooks: [handler(script)] }],
 	};
 }
@@ -202,8 +229,12 @@ export async function hooksStatus(): Promise<{ installed: boolean; detail: strin
 		.filter(([, groups]) => (groups ?? []).some((g) => (g.hooks ?? []).some((h) => typeof h.command === "string" && h.command.includes(MARK))))
 		.map(([event]) => event);
 	const installed = scriptOk && events.includes("SessionStart") && events.includes("Stop");
+	const missing = Object.keys(desiredHooks(scriptPath)).filter((e) => !events.includes(e));
+	const asks = (settings.hooks?.PermissionRequest ?? []).some((g) => (g.hooks ?? []).some((h) => h.command?.endsWith(`${MARK} ask`)));
+	if (!asks && !missing.includes("PermissionRequest")) missing.push("PermissionRequest");
+	const update = missing.length > 0 ? `; faltan ${missing.length} de esta versión: pulsa «Instalar / actualizar»` : "";
 	return {
 		installed,
-		detail: installed ? `${events.length} eventos conectados` : scriptOk ? "faltan entradas en settings.json" : "falta el script notificador",
+		detail: installed ? `${events.length} eventos conectados${update}` : scriptOk ? "faltan entradas en settings.json" : "falta el script notificador",
 	};
 }

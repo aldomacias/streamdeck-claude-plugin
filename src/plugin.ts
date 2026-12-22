@@ -3,11 +3,12 @@ import streamDeck from "@elgato/streamdeck";
 import { SessionAction } from "./actions/session.js";
 import { UsageAction } from "./actions/usage.js";
 import { syncNotifierPort } from "./hooks-install.js";
+import { PermissionBroker } from "./permissions.js";
 import { parsePort, startHookServer } from "./server.js";
 import { SessionRegistry } from "./sessions.js";
 import { UsageStore } from "./usage-store.js";
 
-type GlobalSettings = { port?: number | string };
+type GlobalSettings = { port?: number | string; /** Aprobar permisos desde el deck. */ permissions?: boolean };
 
 /** El inspector guarda el puerto mientras escribes; se espera a que dejes de teclear antes de reabrir. */
 const PORT_DEBOUNCE_MS = 1500;
@@ -16,7 +17,9 @@ streamDeck.logger.setLevel("info");
 
 const registry = new SessionRegistry();
 const store = new UsageStore();
-const sessionAction = new SessionAction(registry);
+const broker = new PermissionBroker();
+broker.on("resolved", (id: string) => registry.permissionResolved(id));
+const sessionAction = new SessionAction(registry, broker);
 
 streamDeck.actions.registerAction(sessionAction);
 streamDeck.actions.registerAction(new UsageAction(store));
@@ -47,7 +50,7 @@ function listen(port: number): void {
 				},
 				(err: Error) => streamDeck.logger.warn(`No se pudo actualizar el notificador: ${err.message}`),
 			);
-		});
+		}, broker);
 	};
 	if (!prev) {
 		start();
@@ -58,6 +61,7 @@ function listen(port: number): void {
 }
 
 streamDeck.settings.onDidReceiveGlobalSettings<GlobalSettings>((ev) => {
+	broker.setEnabled(ev.settings.permissions === true);
 	clearTimeout(pendingPort);
 	pendingPort = setTimeout(() => listen(parsePort(ev.settings.port)), PORT_DEBOUNCE_MS);
 });
@@ -65,4 +69,5 @@ streamDeck.settings.onDidReceiveGlobalSettings<GlobalSettings>((ev) => {
 await streamDeck.connect();
 
 const globals = await streamDeck.settings.getGlobalSettings<GlobalSettings>();
+broker.setEnabled(globals.permissions === true);
 listen(parsePort(globals.port));

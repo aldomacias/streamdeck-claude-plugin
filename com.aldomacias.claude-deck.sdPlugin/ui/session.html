@@ -4,10 +4,10 @@
 	<meta charset="utf-8" />
 	<title>Sesión de Claude Code</title>
 	<script src="https://sdpi-components.dev/releases/v4/sdpi-components.js"></script>
-	<style>#status { font-size: 11px; line-height: 1.4; color: #9a9a9a; white-space: pre-wrap; }</style>
+	<style>#status, .note { font-size: 11px; line-height: 1.4; color: #9a9a9a; white-space: pre-wrap; }</style>
 </head>
 <body>
-	<sdpi-item label="Slot" info="Cada sesión nueva de Claude Code ocupa el slot libre más bajo. Pon 1, 2, 3… en teclas distintas.">
+	<sdpi-item label="Slot" info="Cada sesión que uses toma una tecla libre. Si no hay, toma la de una sesión en espera. Pon 1, 2, 3… en teclas distintas.">
 		<sdpi-range setting="slot" min="1" max="16" step="1" default="1" showlabels></sdpi-range>
 	</sdpi-item>
 	<sdpi-item label="Proyecto" info="Opcional. Si lo llenas, la tecla sigue a la sesión cuya carpeta contenga este texto (ignora el slot). Esa sesión ya no se repite en su tecla de slot.">
@@ -21,6 +21,12 @@
 	</sdpi-item>
 	<sdpi-item label="Nombre" info="Opcional. Texto que se muestra en lugar del nombre de la carpeta (máx. 12 caracteres visibles).">
 		<sdpi-textfield setting="label" maxlength="16" placeholder="nombre de la carpeta"></sdpi-textfield>
+	</sdpi-item>
+	<sdpi-item label="Mostrar" info="El título es el de /rename o el que genera Claude. Útil con varias sesiones en la misma carpeta.">
+		<sdpi-select setting="nameFrom" default="folder">
+			<option value="folder">Nombre de la carpeta</option>
+			<option value="title">Título de la sesión</option>
+		</sdpi-select>
 	</sdpi-item>
 	<sdpi-item label="Mantener" info="Cuánto hay que mantener la tecla para liberar el slot.">
 		<sdpi-select setting="longPressSec" value-type="number" default="1.2">
@@ -44,6 +50,10 @@
 	<sdpi-item label="Te necesita">
 		<sdpi-checkbox setting="steady" label="Ámbar fijo, sin parpadeo"></sdpi-checkbox>
 	</sdpi-item>
+	<sdpi-item label="Permisos">
+		<sdpi-checkbox setting="permissions" global label="Aprobar permisos desde el deck"></sdpi-checkbox>
+	</sdpi-item>
+	<sdpi-item label=""><div class="note">Común a todas las teclas. Mantén la tecla para aprobar solo esa petición, cuando ya la mostró completa. El diálogo de Claude Code sigue apareciendo.</div></sdpi-item>
 	<sdpi-item label="Puerto" info="Común a todas las teclas (1024–65535, vacío = 17875). Al cambiarlo, el plugin reabre el servidor y actualiza el notificador; no hace falta reiniciar Claude Code.">
 		<sdpi-textfield setting="port" global pattern="\d{4,5}" placeholder="17875"></sdpi-textfield>
 	</sdpi-item>

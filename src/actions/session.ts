@@ -12,7 +12,8 @@ import streamDeck, {
 import type { JsonValue } from "@elgato/utils";
 import { hooksStatus, installHooks } from "../hooks-install.js";
 import { hostLabel, jumpTo } from "../jump.js";
-import { renderEmptySlot, renderSession, toDataUri } from "../render.js";
+import { type PendingPermission, type PermissionBroker, readiness, type Showing, track } from "../permissions.js";
+import { renderEmptySlot, renderPermission, renderSession, toDataUri } from "../render.js";
 import type { ServerStatus } from "../server.js";
 import { assignKeys, type KeyAssignment, type Session, type SessionRegistry } from "../sessions.js";
 
@@ -31,20 +32,30 @@ type SessionSettings = {
 	steady?: boolean;
 	/** Pulsación corta: "focus" = ir a la sesión y confirmar (por defecto); "ack" = solo confirmar. */
 	pressAction?: "focus" | "ack";
+	/** Qué nombre mostrar: carpeta (por defecto) o título de la sesión. */
+	nameFrom?: "folder" | "title";
 };
 
 const DEFAULT_LONG_PRESS_SEC = 1.2;
+/** Aprobar nunca es más rápido que esto, aunque liberar el slot esté puesto en 0,5 s. */
+const MIN_APPROVE_MS = 1000;
 
 @action({ UUID: "com.aldomacias.claude-deck.session" })
 export class SessionAction extends SingletonAction<SessionSettings> {
 	private readonly settingsCache = new Map<string, SessionSettings>();
 	private readonly pressTimers = new Map<string, NodeJS.Timeout>();
+	private readonly showing = new Map<string, Showing>();
+	private readonly holding = new Map<string, string>();
 	private tick?: NodeJS.Timeout;
 	private frame = 0;
 	private serverStatus: ServerStatus = { listening: false, port: 0 };
 
-	constructor(private readonly registry: SessionRegistry) {
+	constructor(
+		private readonly registry: SessionRegistry,
+		private readonly broker: PermissionBroker,
+	) {
 		super();
+		broker.on("change", () => void this.renderAll());
 		registry.on("change", () => void this.renderAll());
 	}
 
@@ -62,6 +73,7 @@ export class SessionAction extends SingletonAction<SessionSettings> {
 			await ev.action.setSettings(settings);
 		}
 		this.settingsCache.set(ev.action.id, settings);
+		this.syncVisible();
 		// Una tecla nueva puede quedarse una sesión que mostraba otra: se repintan todas.
 		await this.renderAll();
 		this.ensureTick();
@@ -69,6 +81,8 @@ export class SessionAction extends SingletonAction<SessionSettings> {
 
 	override onWillDisappear(ev: WillDisappearEvent<SessionSettings>): void {
 		this.settingsCache.delete(ev.action.id);
+		this.showing.delete(ev.action.id);
+		this.holding.delete(ev.action.id);
 		clearTimeout(this.pressTimers.get(ev.action.id));
 		this.pressTimers.delete(ev.action.id);
 		if (this.settingsCache.size === 0 && this.tick) {
@@ -76,17 +90,24 @@ export class SessionAction extends SingletonAction<SessionSettings> {
 			this.tick = undefined;
 			return;
 		}
+		this.syncVisible();
 		void this.renderAll();
 	}
 
 	override async onDidReceiveSettings(ev: DidReceiveSettingsEvent<SessionSettings>): Promise<void> {
 		if (!ev.action.isKey()) return;
 		this.settingsCache.set(ev.action.id, ev.payload.settings);
+		this.syncVisible();
 		await this.renderAll();
 	}
 
 	override onKeyDown(ev: KeyDownEvent<SessionSettings>): void {
 		const id = ev.action.id;
+		const asked = this.pendingFor(id);
+		if (asked) {
+			this.holdToApprove(ev, asked);
+			return;
+		}
 		const timer = setTimeout(() => {
 			this.pressTimers.delete(id);
 			const s = this.sessionFor(id);
@@ -103,9 +124,12 @@ export class SessionAction extends SingletonAction<SessionSettings> {
 		if (!timer) return; // ya fue pulsación larga
 		clearTimeout(timer);
 		this.pressTimers.delete(ev.action.id);
+		const wasHolding = this.holding.delete(ev.action.id);
+		if (wasHolding) void this.renderAll();
 		const s = this.sessionFor(ev.action.id);
 		if (!s) return;
-		this.registry.acknowledge(s.id);
+		// Con un permiso pendiente, una pulsación corta solo te lleva a verlo.
+		if (!this.broker.forSession(s.id)) this.registry.acknowledge(s.id);
 		if (ev.payload.settings.pressAction === "ack") return;
 		jumpTo(s).then(
 			(jumped) => {
@@ -132,6 +156,30 @@ export class SessionAction extends SingletonAction<SessionSettings> {
 		if (payload?.event === "hooksStatus") await this.sendHooksStatus();
 	}
 
+	/** La petición que esta tecla tiene a la vista, si sigue pendiente. */
+	private pendingFor(actionId: string): { p: PendingPermission; showing: Showing } | undefined {
+		const p = this.broker.forSession(this.sessionFor(actionId)?.id);
+		const showing = this.showing.get(actionId);
+		return p && showing?.id === p.id ? { p, showing } : undefined;
+	}
+
+	/** Mantener aprueba exactamente la petición que se veía al empezar a pulsar. */
+	private holdToApprove(ev: KeyDownEvent<SessionSettings>, { p, showing }: { p: PendingPermission; showing: Showing }): void {
+		const id = ev.action.id;
+		const ready = readiness(p, showing) === "ready";
+		if (ready) this.holding.set(id, p.id);
+		const timer = setTimeout(
+			() => {
+				this.pressTimers.delete(id);
+				this.holding.delete(id);
+				void (ready && this.broker.approve(p.id) ? ev.action.showOk() : ev.action.showAlert());
+			},
+			Math.max(MIN_APPROVE_MS, longPressMs(ev.payload.settings)),
+		);
+		this.pressTimers.set(id, timer);
+		if (ready) void this.renderAll();
+	}
+
 	private reply(data: Record<string, JsonValue>): void {
 		void streamDeck.ui.sendToPropertyInspector({ event: "hooksStatus", ...data });
 	}
@@ -144,6 +192,10 @@ export class SessionAction extends SingletonAction<SessionSettings> {
 
 	private sessionFor(actionId: string): Session | undefined {
 		return assignKeys(this.settingsCache, this.registry).get(actionId)?.session;
+	}
+
+	private syncVisible(): void {
+		this.registry.setVisibleSlots([...this.settingsCache.values()].filter((s) => !s.project?.trim()).map((s) => s.slot ?? 0));
 	}
 
 	private nextFreeSlot(exceptId: string): number {
@@ -187,7 +239,7 @@ export class SessionAction extends SingletonAction<SessionSettings> {
 			if (!settings || !slot) continue;
 			if (onlyAnimated) {
 				const state = slot.session?.state;
-				const animated = state === "working" || state === "needs_you";
+				const animated = state === "working" || state === "needs_you" || this.broker.forSession(slot.session?.id) !== undefined;
 				if (!animated && this.frame % 10 !== 0) continue;
 			}
 			await this.render(a, settings, slot);
@@ -195,7 +247,15 @@ export class SessionAction extends SingletonAction<SessionSettings> {
 	}
 
 	private async render(key: KeyAction<SessionSettings>, settings: SessionSettings, slot: KeyAssignment): Promise<void> {
-		const label = settings.label?.trim();
+		const asked = this.broker.forSession(slot.session?.id);
+		const showing = track(this.showing.get(key.id), asked);
+		if (asked && showing) {
+			this.showing.set(key.id, showing);
+			await key.setImage(toDataUri(renderPermission(asked, showing, { holding: this.holding.get(key.id) === asked.id })));
+			return;
+		}
+		this.showing.delete(key.id);
+		const label = settings.label?.trim() || (settings.nameFrom === "title" ? slot.session?.title : undefined);
 		const svg = slot.session
 			? renderSession(slot.session, this.frame, { label, steady: settings.steady === true, host: hostLabel(slot.session.client) })
 			: renderEmptySlot(settings.slot, this.emptyNote(settings, slot));

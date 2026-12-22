@@ -1,8 +1,10 @@
 import http from "node:http";
+import type { PermissionBroker } from "./permissions.js";
 import type { ClientInfo, HookEvent, SessionRegistry } from "./sessions.js";
 
 export const DEFAULT_PORT = 17875;
-const MAX_BODY = 64 * 1024;
+/** Un PostToolUse incluye la salida de la herramienta; leer un archivo grande supera con facilidad 1 MB. */
+const MAX_BODY = 16 * 1024 * 1024;
 
 export interface ServerStatus {
 	listening: boolean;
@@ -40,6 +42,7 @@ export function parsePort(value: unknown): number {
 /**
  * Receptor local de los hooks de Claude Code. Solo escucha en 127.0.0.1.
  *   POST /event?hint=<needs_you|idle>  ← JSON del hook (stdin) reenviado por claude-deck-notify.sh
+ *   POST /permission                    ← PermissionRequest: la respuesta espera a que decidas en una tecla
  *   GET  /sessions                      ← estado actual (para depurar)
  *   GET  /events                        ← últimos 300 eventos recibidos y el estado que dejaron (para depurar)
  *   GET  /health
@@ -53,6 +56,7 @@ export function startHookServer(
 	registry: SessionRegistry,
 	logger: Logger,
 	onStatus: (status: ServerStatus) => void,
+	broker?: PermissionBroker,
 ): http.Server {
 	const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
 	const server = http.createServer((req, res) => {
@@ -84,13 +88,15 @@ export function startHookServer(
 			return;
 		}
 
-		if (req.method === "POST" && url.pathname === "/event") {
-			let body = "";
+		if (req.method === "POST" && (url.pathname === "/event" || url.pathname === "/permission")) {
+			const chunks: Buffer[] = [];
+			let size = 0;
 			let tooBig = false;
 			req.on("data", (chunk: Buffer) => {
 				if (tooBig) return;
-				body += chunk.toString("utf8");
-				if (body.length > MAX_BODY) {
+				chunks.push(chunk);
+				size += chunk.length;
+				if (size > MAX_BODY) {
 					tooBig = true;
 					res.writeHead(413).end();
 					req.destroy();
@@ -99,6 +105,7 @@ export function startHookServer(
 			req.on("end", () => {
 				if (tooBig) return;
 				try {
+					const body = Buffer.concat(chunks).toString("utf8");
 					const ev = (body.trim() ? JSON.parse(body) : {}) as HookEvent;
 					// hint y origen solo vienen de la URL (saneada por el notificador), nunca del cuerpo.
 					delete ev.hint;
@@ -107,7 +114,19 @@ export function startHookServer(
 					if (hint) ev.hint = hint;
 					const client = clientFromQuery(url.searchParams);
 					if (client) ev.client = client;
+					broker?.observe(ev);
 					registry.apply(ev);
+					if (url.pathname === "/permission" && ev.hook_event_name === "PermissionRequest") {
+						const cancel = broker?.ask(ev, (decision) => {
+							if (res.destroyed || res.writableEnded) return;
+							if (decision) res.writeHead(200, { "Content-Type": "application/json" }).end(decision);
+							else res.writeHead(204).end();
+						});
+						if (cancel) {
+							res.on("close", cancel); // el hook murió: ya contestaste en Claude Code
+							return;
+						}
+					}
 					res.writeHead(204).end();
 				} catch (err) {
 					logger.warn(`Evento inválido: ${(err as Error).message}`);

@@ -1,3 +1,4 @@
+import { type PendingPermission, pageIndex, readiness, type Showing } from "./permissions.js";
 import type { Session, SessionState } from "./sessions.js";
 import type { UsageSnapshot, UsageStatus, UsageWindow } from "./usage-store.js";
 
@@ -76,7 +77,9 @@ export function renderSession(s: Session, frame: number, face: SessionFace = {},
 			const dots = [0, 1, 2]
 				.map((i) => `<circle cx="${52 + i * 20}" cy="89" r="6" fill="${i < n ? p.fg : p.accent}" opacity="${i < n ? 1 : 0.35}"/>`)
 				.join("");
-			glyph = dots;
+			const done = [...s.tasks.values()].filter(Boolean).length;
+			// Con lista de tareas, el avance (3/7) sustituye a los puntos grandes.
+			glyph = s.tasks.size > 0 ? text(72, 100, 34, p.fg, `${done}/${s.tasks.size}`, { weight: 700 }) : dots;
 			break;
 		}
 		case "needs_you":
@@ -93,16 +96,42 @@ export function renderSession(s: Session, frame: number, face: SessionFace = {},
 	}
 
 	// Esquinas y pie en letra grande: en el dispositivo la tecla mide ~1,4 cm.
-	const bottom = s.detail ? truncate(s.detail, 12) : p.label;
+	const agents = s.state === "working" && s.agents.size > 0 ? `${s.agents.size} ${s.agents.size === 1 ? "agente" : "agentes"}` : "";
+	const bottom = agents || (s.detail ? truncate(s.detail, 12) : p.label);
+	const corner = [s.slot > 0 ? `S${s.slot}` : "", face.host ?? ""].filter(Boolean).join(" ");
 	const showClock = s.state === "working" || s.state === "needs_you";
 
 	return wrap(
 		bg,
-		text(12, 26, 16, p.accent, face.host ? `S${s.slot} ${face.host}` : `S${s.slot}`, { anchor: "start", weight: 600 }) +
+		text(12, 26, 16, p.accent, corner, { anchor: "start", weight: 600 }) +
 			(showClock ? text(132, 26, 16, p.accent, elapsed(s.since, now), { anchor: "end", weight: 600 }) : "") +
 			text(72, 55, 18, p.fg, truncate(face.label || s.project, 12), { weight: 700 }) +
 			glyph +
 			text(72, 135, 19, p.accent, bottom, { weight: 600 }),
+	);
+}
+
+/* ───────────────────────── Permisos ───────────────────────── */
+
+const MONO = `font-family="Menlo, 'SF Mono', Consolas, 'DejaVu Sans Mono', monospace"`;
+
+export function renderPermission(p: PendingPermission, showing: Showing, opts: { holding?: boolean } = {}, now = Date.now()): string {
+	const state = readiness(p, showing, now);
+	const page = pageIndex(p, showing, now);
+	const total = p.pages?.length ?? 0;
+	const bg = opts.holding ? "#15803d" : "#7a4a06";
+	const accent = opts.holding ? "#bbf7d0" : "#ffe3a3";
+	const foot = opts.holding ? "sigue…" : { ready: "mantén: sí", reading: total > 1 ? "leyendo…" : "…", too_long: "ver en Claude" }[state];
+	const right = total > 1 ? `${page + 1}/${total}` : "";
+	const rows = p.pages?.[page] ?? ["Muy largo", "para la tecla"];
+	const body = rows.map((r, i) => `<text x="13" y="${61 + i * 18}" font-size="15" fill="#ffffff" xml:space="preserve" ${MONO}>${esc(r)}</text>`).join("");
+	return wrap(
+		bg,
+		text(12, 21, 14, accent, truncate(p.project, right ? 12 : 16), { anchor: "start", weight: 600 }) +
+			text(132, 21, 14, accent, right, { anchor: "end", weight: 600 }) +
+			text(12, 41, 15, "#ffffff", truncate(p.tool, 14), { anchor: "start", weight: 700 }) +
+			body +
+			text(72, 136, 17, accent, foot, { weight: 700 }),
 	);
 }
 

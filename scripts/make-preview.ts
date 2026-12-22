@@ -12,7 +12,7 @@ import type { Session } from "../src/sessions.js";
 
 const now = Date.now();
 const t = { amber: 50, red: 80 };
-const s = (over: Partial<Session>): Session => ({ id: "x", project: "web-app", cwd: "", state: "idle", detail: "", since: now - 222_000, lastEvent: now, slot: 1, turns: 1, ...over });
+const s = (over: Partial<Session>): Session => ({ id: "x", project: "web-app", cwd: "", state: "idle", detail: "", since: now - 222_000, lastEvent: now, slot: 1, turns: 1, agents: new Set(), tasks: new Map(), stoppedAt: 0, ...over });
 const inMin = (min: number): string => new Date(now + min * 60_000 + 30_000).toISOString();
 
 const rows = [

@@ -13,10 +13,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { desiredHooks, hooksStatus, installHooks, notifierScript, syncNotifierPort, uninstallHooks } from "../src/hooks-install.js";
-import { renderEmptySlot, renderSession, renderUsageBoth, renderUsageRing, renderUsageStatus } from "../src/render.js";
+import { renderEmptySlot, renderPermission, renderSession, renderUsageBoth, renderUsageRing, renderUsageStatus } from "../src/render.js";
+import { describe, type PendingPermission, PermissionBroker, paginate, readiness, track } from "../src/permissions.js";
 import { hostKind, hostLabel, jumpPlan } from "../src/jump.js";
 import { clientFromQuery, DEFAULT_PORT, parsePort, startHookServer } from "../src/server.js";
-import { assignKeys, type ClientInfo, type KeyTarget, SessionRegistry, type Session } from "../src/sessions.js";
+import { assignKeys, type ClientInfo, type HookEvent, type KeyTarget, SessionRegistry, type Session } from "../src/sessions.js";
 
 const PORT = 17999;
 const log = { info: (m: string) => console.log("  [srv]", m), warn: (m: string) => console.log("  [srv!]", m), error: (m: string) => console.log("  [srv✕]", m) };
@@ -181,7 +182,7 @@ async function main(): Promise<void> {
 
 	// a dónde lleva cada tecla
 	assert.equal(clientFromQuery(new URLSearchParams("hint=idle&entry=&tty=")), undefined);
-	const sess = (id: string, cwd: string, client?: ClientInfo): Session => ({ id, project: "p", cwd, state: "idle", detail: "", since: 0, lastEvent: 0, slot: 1, turns: 0, client });
+	const sess = (id: string, cwd: string, client?: ClientInfo): Session => ({ id, project: "p", cwd, state: "idle", detail: "", since: 0, lastEvent: 0, slot: 1, turns: 0, client, agents: new Set(), tasks: new Map(), stoppedAt: 0 });
 	const desk = clientFromQuery(new URLSearchParams("entry=claude-desktop&bundle=com.anthropic.claudefordesktop&host=local_0a1b2c3d-test"));
 	assert.equal(hostKind(desk), "desktop");
 	assert.equal(hostLabel(desk), "app");
@@ -211,6 +212,113 @@ async function main(): Promise<void> {
 	assert.deepEqual(jumpPlan(sess("s", "/x"), "darwin"), [], "sin origen: nada");
 	console.log("   ✓ plan para ir a la sesión (app, VS Code, iTerm, Terminal, otras)");
 
+	// 1.4: sesiones dormidas, reparto con más sesiones que teclas y eventos nuevos
+	{
+		const reg = new SessionRegistry();
+		reg.setVisibleSlots([1, 2, 3, 4]);
+		const send = (id: string, hook_event_name: string, over: Record<string, unknown> = {}): void => reg.apply({ session_id: id, cwd: `/code/${id}`, hook_event_name, ...over });
+		// Lo que pasó de verdad en diciembre de 2026: la app reanuda 8 sesiones al abrirse
+		for (let i = 0; i < 8; i++) send(`old${i}`, "SessionStart", { source: "resume" });
+		assert.ok(reg.list().every((s) => s.slot === 0), "reanudadas: no ocupan tecla");
+		send("new", "SessionStart", { source: "startup" });
+		assert.equal(reg.get("new")?.slot, 1, "la sesión nueva sí");
+		send("old3", "UserPromptSubmit", { session_title: "Arreglar login" });
+		assert.equal(reg.get("old3")?.slot, 2, "una dormida despierta al usarla");
+		assert.equal(reg.get("old3")?.title, "Arreglar login");
+		assert.equal(reg.byProject("old")?.id, "old3", "por proyecto gana la que está en uso");
+		for (const id of ["w3", "w4"]) send(id, "UserPromptSubmit");
+		send("w5", "UserPromptSubmit"); // 5 sesiones, 4 teclas
+		assert.equal(reg.get("w5")?.slot, 1, "toma la tecla de la que está en espera");
+		assert.ok((reg.get("new")?.slot ?? 0) > 4);
+		send("w6", "UserPromptSubmit");
+		assert.ok((reg.get("w6")?.slot ?? 0) > 4, "todas trabajando: espera");
+		send("w6", "PermissionRequest", { tool_name: "Bash" });
+		assert.ok((reg.get("w6")?.slot ?? 9) <= 4, "si te necesita, siempre se ve");
+		assert.equal(new Set(reg.list().filter((s) => s.slot).map((s) => s.slot)).size, reg.list().filter((s) => s.slot).length, "slots únicos");
+		// permiso concedido y la herramienta falla: ya no se queda en ámbar
+		send("w6", "PostToolUseFailure", { tool_name: "Bash" });
+		assert.equal(reg.get("w6")?.state, "working");
+		send("w6", "Interrupt", { source: "user", reason: "stop" });
+		assert.equal(reg.get("w6")?.state, "idle", "Esc");
+		send("w6", "PostToolUseFailure", { tool_name: "Bash" });
+		assert.equal(reg.get("w6")?.state, "idle", "un evento tardío no reabre el turno");
+		send("w5", "SessionStart", { source: "compact" });
+		assert.equal(reg.get("w5")?.state, "working", "compactar a mitad de turno no lo pone en espera");
+		send("w5", "TaskCreated", { task_id: "1" });
+		send("w5", "TaskCreated", { task_id: "2" });
+		send("w5", "TaskCompleted", { task_id: "1" });
+		assert.ok(renderSession(reg.get("w5")!, 0).includes(">1/2<"));
+		send("w5", "SubagentStart", { agent_id: "a1" });
+		assert.ok(renderSession(reg.get("w5")!, 0).includes(">1 agente<"));
+		send("w5", "Stop", { background_tasks: [{ status: "running" }] });
+		assert.equal(reg.get("w5")?.detail, "1 en fondo");
+		send("w5", "PreToolUse", { agent_id: "a1", tool_name: "Grep" });
+		assert.equal(reg.get("w5")?.state, "working");
+		send("w5", "SubagentStop", { agent_id: "a1" });
+		assert.equal(reg.get("w5")?.state, "done", "acaba el último agente de fondo → listo");
+		send("w4", "StopFailure", { error: "rate_limit" });
+		assert.equal(reg.get("w4")?.detail, "límite");
+		console.log("   ✓ 1.4: dormidas sin tecla, reparto, Esc, fallos, tareas, subagentes, contexto");
+	}
+	{
+		const big = JSON.stringify({ session_id: "BIG", hook_event_name: "PostToolUse", tool_name: "Read", tool_response: "ñ".repeat(1_500_000) });
+		const f = await fs.mkdtemp(path.join(os.tmpdir(), "cd-big-"));
+		await fs.writeFile(path.join(f, "n.sh"), notifierScript(PORT), { mode: 0o755 });
+		await runNotifier(path.join(f, "n.sh"), "", big);
+		await new Promise((res) => setTimeout(res, 500));
+		assert.equal(registry.get("BIG")?.state, "working", "un evento de 3 MB llega");
+		await fs.rm(f, { recursive: true });
+		await post({ session_id: "BIG", hook_event_name: "SessionEnd" });
+		console.log("   ✓ eventos grandes (3 MB) llegan completos");
+	}
+
+	// 1.5: permisos
+	{
+		const bytes = (s: string): string => (paginate(s) ?? []).flat().join("");
+		assert.equal(bytes("a\nb\u202Ec  d"), "a⏎b\\u{202e}c␣␣d", "nada invisible");
+		assert.equal(bytes("ls 全"), "ls \\u{5168}", "los anchos no se salen de la tecla");
+		assert.equal(bytes("a\u0000\u00a0\u200b\r"), "a\\u{0}\\u{a0}\\u{200b}\\u{d}");
+		assert.equal(paginate("x".repeat(416))?.length, 8);
+		assert.equal(paginate("x".repeat(417)), undefined, "demasiado largo: no se puede aprobar desde la tecla");
+		assert.equal(describe("mcp__Gmail__send_message", { to: "a@b.c" }), '[Gmail] {"to":"a@b.c"}');
+		assert.equal(describe("Edit", { file_path: "/w/a/x.ts", old_string: "1", new_string: "1\n2" }, "/w/a"), "x.ts +2 −1");
+		assert.ok(describe("Bash", { command: "ls", dangerouslyDisableSandbox: true }).includes("SIN SANDBOX"));
+
+		const b = new PermissionBroker();
+		const out: (string | undefined)[] = [];
+		const req = (command: string, over = {}): HookEvent => ({ session_id: "P", cwd: "/w/app", hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command }, ...over });
+		const ask = (ev: HookEvent): boolean => b.ask(ev, (r) => out.push(r)) !== undefined;
+		assert.equal(ask(req("ls")), false, "apagado de fábrica");
+		b.setEnabled(true);
+		assert.equal(ask(req("ls", { client: { entry: "sdk-cli" } })), false, "claude -p no espera");
+		assert.equal(ask(req("ls", { tool_name: "AskUserQuestion" })), false);
+		assert.ok(ask(req("uno")) && ask(req("dos")));
+		const [p1, p2] = b.list();
+		const t0 = Date.now();
+		const show = track(undefined, p1, t0)!;
+		assert.equal(readiness(p1!, show, t0 + 100), "reading", "recién aparecida: aún no");
+		assert.equal(readiness(p1!, show, t0 + 900), "ready");
+		assert.notEqual(track(show, p2, t0 + 900)?.since, t0, "otra petición reinicia el reloj");
+		assert.equal(b.approve(p2!.id), true, "resuelve la indicada, no la primera");
+		assert.deepEqual(JSON.parse(out.pop()!), { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+		assert.equal(b.approve(p2!.id), false, "una sola vez");
+		assert.equal(b.list()[0]?.id, p1!.id);
+		b.observe(req("otro", { hook_event_name: "PostToolUse" }));
+		assert.equal(b.list().length, 1, "terminó otra llamada: sigue pendiente");
+		b.observe(req("uno", { hook_event_name: "PostToolUse" }));
+		assert.equal(b.list().length, 0, "dijiste Sí en la terminal: se retira");
+		assert.equal(out.pop(), undefined);
+		ask(req("z".repeat(500)));
+		assert.equal(b.approve(b.list()[0]!.id), false, "lo que no cabe no se aprueba");
+		const long = paginate("x".repeat(100))!;
+		assert.equal(readiness({ ...p1!, pages: long }, show, t0 + 3900), "reading", "2 páginas: hay que verlas todas");
+		assert.equal(readiness({ ...p1!, pages: long }, show, t0 + 4000), "ready");
+		ask(req("uno"));
+		b.setEnabled(false);
+		assert.equal(b.list().length, 0, "apagarlo suelta lo pendiente");
+		console.log("   ✓ 1.5: permisos (visible, completo, una sola vez, limpieza)");
+	}
+
 	console.log("2. notificador .sh real");
 	const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "claude-deck-"));
 	const script = path.join(tmp, "claude-deck-notify.sh");
@@ -218,7 +326,7 @@ async function main(): Promise<void> {
 	const r = await runNotifier(script, "needs_you", JSON.stringify({ session_id: "C", hook_event_name: "Notification", cwd: "/tmp/otro" }));
 	assert.equal(r.stdout, "");
 	assert.equal(r.code, 0);
-	await new Promise((res) => setTimeout(res, 50));
+	await new Promise((res) => setTimeout(res, 150));
 	assert.equal(registry.get("C")?.state, "needs_you");
 	console.log(`   ✓ curl → plugin en ${r.ms} ms, salida vacía, exit 0`);
 	// origen de la sesión: viaja en la URL, sin caracteres que rompan la query
@@ -228,10 +336,10 @@ async function main(): Promise<void> {
 		ITERM_SESSION_ID: "w0t1p0:9F5C-AB12&x=1",
 		__CFBundleIdentifier: "com.googlecode.iterm2",
 	});
-	await new Promise((res) => setTimeout(res, 50));
+	await new Promise((res) => setTimeout(res, 150));
 	assert.deepEqual(registry.get("C")?.client, { entry: "cli", term: "iTerm.app", itermSession: "w0t1p0:9F5C-AB12x1", bundle: "com.googlecode.iterm2" });
 	await runNotifier(script, "", JSON.stringify({ session_id: "C", hook_event_name: "PostToolUse", tool_name: "Bash" }));
-	await new Promise((res) => setTimeout(res, 50));
+	await new Promise((res) => setTimeout(res, 150));
 	assert.equal(registry.get("C")?.client?.term, "iTerm.app", "un evento sin entorno no borra el origen");
 	console.log("   ✓ el notificador manda dónde corre la sesión");
 	// sin servidor escuchando tampoco falla ni tarda
@@ -250,7 +358,7 @@ async function main(): Promise<void> {
 	assert.equal(settings.model, "opus", "conserva otras claves");
 	assert.equal(settings.hooks.Stop[0].hooks[0].command, "echo mio", "conserva hooks ajenos");
 	assert.equal(settings.hooks.Stop.length, 2);
-	assert.equal(Object.keys(desiredHooks("x")).length, 11);
+	assert.equal(Object.keys(desiredHooks("x")).length, 18);
 	for (const ev of Object.keys(desiredHooks("x"))) assert.ok(settings.hooks[ev], `falta ${ev}`);
 	assert.ok(settings.hooks.Notification.some((g: { matcher: string }) => g.matcher.includes("permission_prompt")));
 	assert.ok(settings.hooks.PreToolUse[0].hooks[0].async === true);
@@ -276,7 +384,8 @@ async function main(): Promise<void> {
 	const out = path.join("test", "out");
 	await fs.mkdir(out, { recursive: true });
 	const now = Date.now();
-	const mk = (over: Partial<Session>): Session => ({ id: "x", project: "web-app-frontend", cwd: "", state: "idle", detail: "", since: now - 222_000, lastEvent: now, slot: 1, turns: 1, ...over });
+	const mk = (over: Partial<Session>): Session => ({ id: "x", project: "web-app-frontend", cwd: "", state: "idle", detail: "", since: now - 222_000, lastEvent: now, slot: 1, turns: 1, agents: new Set(), tasks: new Map(), stoppedAt: 0, ...over });
+	const perm = (tool: string, what: string): PendingPermission => ({ id: "p", sessionId: "x", project: "web-app", tool, pages: paginate(what), askedAt: now });
 	const faces: Record<string, string> = {
 		"s-idle": renderSession(mk({ state: "idle" }), 0),
 		"s-working": renderSession(mk({ state: "working", detail: "Bash" }), 1),
@@ -286,6 +395,13 @@ async function main(): Promise<void> {
 		"s-needs-steady": renderSession(mk({ state: "needs_you", detail: "pregunta" }), 0, { steady: true }),
 		"s-label": renderSession(mk({ state: "working", detail: "Edit" }), 1, { label: "API" }),
 		"s-host": renderSession(mk({ state: "needs_you", detail: "pregunta", slot: 16, since: now - 3_900_000 }), 0, { host: "iTerm" }),
+		"s-tasks": renderSession(mk({ state: "working", detail: "Bash", tasks: new Map([["1", true], ["2", true], ["3", false], ["4", false]]) }), 1, { host: "app" }),
+		"s-agents": renderSession(mk({ state: "working", detail: "Bash", agents: new Set(["a", "b"]) }), 1),
+		"p-ready": renderPermission(perm("Bash", "npm run build"), { id: "p", since: now - 5000 }, {}, now),
+		"p-reading": renderPermission(perm("Bash", "git push origin feature/login --force-with-lease && npm publish --access public"), { id: "p", since: now - 100 }, {}, now),
+		"p-hold": renderPermission(perm("Bash", "npm run build"), { id: "p", since: now - 5000 }, { holding: true }, now),
+		"p-edit": renderPermission(perm("Edit", "src/render.ts +12 −3"), { id: "p", since: now - 5000 }, {}, now),
+		"p-long": renderPermission(perm("Bash", "x".repeat(900)), { id: "p", since: now - 5000 }, {}, now),
 		"s-empty": renderEmptySlot(3),
 		"s-elsewhere": renderEmptySlot(3, "en otra tecla"),
 		"u-both": renderUsageBoth({ fiveHour: { utilization: 42, resetsAt: new Date(now + 2.3 * 3600e3).toISOString() }, sevenDay: { utilization: 83, resetsAt: new Date(now + 3.2 * 86400e3).toISOString() }, fetchedAt: now, raw: {} }, { amber: 50, red: 80 }),
