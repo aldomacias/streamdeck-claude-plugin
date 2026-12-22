@@ -121,7 +121,7 @@ export function renderPermission(p: PendingPermission, showing: Showing, opts: {
 	const total = p.pages?.length ?? 0;
 	const bg = opts.holding ? "#15803d" : "#7a4a06";
 	const accent = opts.holding ? "#bbf7d0" : "#ffe3a3";
-	const foot = opts.holding ? "sigue…" : { ready: "mantén: sí", reading: total > 1 ? "leyendo…" : "…", too_long: "ver en Claude" }[state];
+	const foot = opts.holding ? "sigue…" : { ready: "mantén: sí", reading: total > 1 ? "leyendo…" : "…", in_claude: "ver en Claude" }[state];
 	const right = total > 1 ? `${page + 1}/${total}` : "";
 	const rows = p.pages?.[page] ?? ["Muy largo", "para la tecla"];
 	const body = rows.map((r, i) => `<text x="13" y="${61 + i * 18}" font-size="15" fill="#ffffff" xml:space="preserve" ${MONO}>${esc(r)}</text>`).join("");

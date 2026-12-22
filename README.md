@@ -104,7 +104,8 @@ Reglas para no aprobar a ciegas:
 - Se aprueba la petición que veías al empezar a pulsar, nunca otra que llegue en medio.
 - Vale solo para esa vez: nunca crea reglas de «permitir siempre», y tus reglas `deny` siguen mandando.
 - Los caracteres invisibles, los que invierten el texto y los no latinos se muestran como código.
-- **`Edit` y `Write` muestran la ruta y el número de líneas, no el contenido.** Si te importa el cambio, revísalo en Claude Code.
+- **`Edit` y `Write` se aprueban en Claude Code.** La tecla solo muestra la ruta y el número de líneas, y dice «ver en Claude».
+- Las herramientas que no son de terminal, incluidas las MCP, muestran su nombre completo y todos sus datos.
 - `claude -p` y el SDK no esperan al deck. Las preguntas y los planes se contestan en Claude Code.
 
 Si contestas «Sí» en la terminal, la tecla sigue mostrando la petición hasta que termina el comando; pulsarla ya no tiene efecto.
@@ -137,7 +138,7 @@ Llavero de macOS ──token (solo lectura)──▶ plugin ──GET api.anthro
   - origen de la sesión.
 
   Los prompts y las entradas de herramientas no se guardan (salvo el permiso pendiente, abajo). El registro de depuración (`/events`) guarda solo nombres de evento y de campo.
-- **Ningún endpoint aprueba permisos.** La decisión solo sale de una tecla y viaja por la misma conexión del hook que preguntó. Mientras espera, el plugin guarda en memoria el comando; lo borra al resolverse.
+- **Ningún endpoint aprueba permisos.** La decisión solo sale de una tecla y viaja por la misma conexión del hook que preguntó, firmada (HMAC-SHA256) para esa petición exacta con una clave que solo lee tu usuario. Si otro programa ocupa el puerto, el notificador descarta lo que conteste. No protege de un programa que ya pueda leer tus archivos con tu usuario. Mientras espera, el plugin guarda en memoria el comando; lo borra al resolverse.
 - **Sin telemetría.** La única conexión saliente es la consulta de uso a `api.anthropic.com`.
 - **Servidor local cerrado.** Escucha solo en `127.0.0.1` y rechaza:
   - peticiones de navegador (cabecera `Origin`);
@@ -149,6 +150,7 @@ Llavero de macOS ──token (solo lectura)──▶ plugin ──GET api.anthro
 - **«Ir a la sesión» no usa shell.** Ejecuta `open` u `osascript` con argumentos separados y valida cada identificador. Solo un editor de la familia VS Code recibe una ruta.
 - **Lo que escribe en tu equipo:**
   - `~/.claude/hooks/claude-deck-notify.sh` y sus entradas en `~/.claude/settings.json`, con respaldo.
+  - `~/.claude/hooks/claude-deck.key`, la clave que firma las aprobaciones (permisos 0600).
   - Al arrancar, el plugin actualiza ese script si ya existe y difiere de su versión (por ejemplo, tras una actualización). Nunca lo crea por su cuenta.
 - **El notificador nunca frena a Claude Code:** envía en segundo plano con `curl --max-time 2` (el cierre de turno espera ~20 ms, para no perderse con `claude -p`), y siempre sale con código 0, aunque Stream Deck esté cerrado.
 
@@ -204,6 +206,7 @@ Antes de empaquetar una versión nueva, sube `Version` en `manifest.json`. Si no
 | `src/server.ts` | Servidor local que recibe los hooks. |
 | `src/sessions.ts` | Registro de sesiones: estados, slots y reparto entre teclas. |
 | `src/jump.ts` | Detecta dónde corre cada sesión y cómo llegar a ella. |
+| `src/approval-key.ts` | Clave local y firma de las aprobaciones. |
 | `src/permissions.ts` | Permisos pendientes: qué se muestra, cuándo se puede aprobar y la respuesta al hook. |
 | `src/hooks-install.ts` | Script notificador e instalación en `settings.json`. |
 | `src/usage-store.ts` | Token y consulta de uso. |

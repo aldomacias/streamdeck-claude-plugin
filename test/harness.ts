@@ -15,6 +15,7 @@ import path from "node:path";
 import { desiredHooks, hooksStatus, installHooks, notifierScript, syncNotifierPort, uninstallHooks } from "../src/hooks-install.js";
 import { renderEmptySlot, renderPermission, renderSession, renderUsageBoth, renderUsageRing, renderUsageStatus } from "../src/render.js";
 import { describe, type PendingPermission, PermissionBroker, paginate, readiness, track } from "../src/permissions.js";
+import { readApprovalKey, signApproval } from "../src/approval-key.js";
 import { hostKind, hostLabel, jumpPlan } from "../src/jump.js";
 import { clientFromQuery, DEFAULT_PORT, parsePort, startHookServer } from "../src/server.js";
 import { assignKeys, type ClientInfo, type HookEvent, type KeyTarget, SessionRegistry, type Session } from "../src/sessions.js";
@@ -280,12 +281,14 @@ async function main(): Promise<void> {
 		assert.equal(bytes("a\u0000\u00a0\u200b\r"), "a\\u{0}\\u{a0}\\u{200b}\\u{d}");
 		assert.equal(paginate("x".repeat(416))?.length, 8);
 		assert.equal(paginate("x".repeat(417)), undefined, "demasiado largo: no se puede aprobar desde la tecla");
-		assert.equal(describe("mcp__Gmail__send_message", { to: "a@b.c" }), '[Gmail] {"to":"a@b.c"}');
+		assert.equal(describe("mcp__Gmail__send_message", { to: "a@b.c" }), 'mcp__Gmail__send_message {"to":"a@b.c"}');
 		assert.equal(describe("Edit", { file_path: "/w/a/x.ts", old_string: "1", new_string: "1\n2" }, "/w/a"), "x.ts +2 −1");
 		assert.ok(describe("Bash", { command: "ls", dangerouslyDisableSandbox: true }).includes("SIN SANDBOX"));
 
+		assert.ok(describe("Bash", { command: "ls", otro: 1 }).includes("otro"), "un campo desconocido no se oculta");
+
 		const b = new PermissionBroker();
-		const out: (string | undefined)[] = [];
+		const out: boolean[] = [];
 		const req = (command: string, over = {}): HookEvent => ({ session_id: "P", cwd: "/w/app", hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command }, ...over });
 		const ask = (ev: HookEvent): boolean => b.ask(ev, (r) => out.push(r)) !== undefined;
 		assert.equal(ask(req("ls")), false, "apagado de fábrica");
@@ -300,14 +303,21 @@ async function main(): Promise<void> {
 		assert.equal(readiness(p1!, show, t0 + 900), "ready");
 		assert.notEqual(track(show, p2, t0 + 900)?.since, t0, "otra petición reinicia el reloj");
 		assert.equal(b.approve(p2!.id), true, "resuelve la indicada, no la primera");
-		assert.deepEqual(JSON.parse(out.pop()!), { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+		assert.equal(out.pop(), true);
 		assert.equal(b.approve(p2!.id), false, "una sola vez");
 		assert.equal(b.list()[0]?.id, p1!.id);
 		b.observe(req("otro", { hook_event_name: "PostToolUse" }));
 		assert.equal(b.list().length, 1, "terminó otra llamada: sigue pendiente");
 		b.observe(req("uno", { hook_event_name: "PostToolUse" }));
 		assert.equal(b.list().length, 0, "dijiste Sí en la terminal: se retira");
-		assert.equal(out.pop(), undefined);
+		assert.equal(out.pop(), false);
+		for (const tool_name of ["Edit", "Write"]) {
+			ask(req("", { tool_name, tool_input: { file_path: "/w/app/x.ts", content: "a", old_string: "a", new_string: "b" } }));
+			const e = b.list()[0]!;
+			assert.equal(readiness(e, track(undefined, e, 0)!, 1e9), "in_claude", `${tool_name}: la tecla no enseña el contenido`);
+			assert.equal(b.approve(e.id), false, `${tool_name} no se aprueba desde la tecla`);
+			b.observe(req("", { hook_event_name: "Stop" }));
+		}
 		ask(req("z".repeat(500)));
 		assert.equal(b.approve(b.list()[0]!.id), false, "lo que no cabe no se aprueba");
 		const long = paginate("x".repeat(100))!;
@@ -380,12 +390,89 @@ async function main(): Promise<void> {
 	assert.equal((await hooksStatus()).installed, false);
 	console.log("   ✓ instala, respalda, no duplica, desinstala limpio");
 
+	console.log("3b. aprobaciones firmadas, con el notificador real");
+	{
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "claude-deck-key-"));
+		process.env.CLAUDE_CONFIG_DIR = home;
+		const askPort = 17997;
+		const { scriptPath } = await installHooks(askPort);
+		const hooksDir = path.dirname(scriptPath);
+		const keyFile = path.join(hooksDir, "claude-deck.key");
+		const key = (await readApprovalKey(hooksDir))!;
+		assert.equal((await fs.stat(keyFile)).mode & 0o777, 0o600, "la clave solo la lee tu usuario");
+		await installHooks(askPort);
+		assert.equal(await readApprovalKey(hooksDir), key, "reinstalar conserva la clave");
+		const payload = JSON.stringify({ session_id: "K", cwd: "/w/app", hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command: "echo 'ñ' \\n $HOME" } }) + "\n";
+		const ALLOW = { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } };
+
+		const broker = new PermissionBroker();
+		broker.setEnabled(true);
+		const real = startHookServer(askPort, new SessionRegistry(), log, () => {}, broker, () => readApprovalKey(hooksDir));
+		await new Promise((r) => real.once("listening", r));
+		broker.once("change", () => setImmediate(() => broker.approve(broker.list()[0]!.id)));
+		assert.deepEqual(JSON.parse((await runNotifier(scriptPath, "ask", payload)).stdout), ALLOW, "aprobada en la tecla");
+		const bare = await fetch(`http://127.0.0.1:${askPort}/permission`, { method: "POST", headers: { "Content-Type": "application/json" }, body: payload });
+		assert.equal(bare.status, 204, "sin nonce no se ofrece en la tecla");
+		await fs.chmod(keyFile, 0o644);
+		assert.equal(await readApprovalKey(hooksDir), undefined, "una clave legible por otros no vale");
+		assert.equal((await runNotifier(scriptPath, "ask", payload)).stdout, "");
+		await fs.chmod(keyFile, 0o600);
+		// si el hook muere (contestaste en Claude Code), la petición se retira y no queda curl esperando
+		const child = spawn("sh", [scriptPath, "ask"], { stdio: ["pipe", "ignore", "ignore"], env: { PATH: process.env.PATH ?? "" } });
+		child.stdin.end(payload);
+		await new Promise((r) => broker.once("change", r));
+		assert.equal(broker.list().length, 1);
+		const gone = new Promise((r) => broker.once("change", r));
+		child.kill("SIGTERM");
+		await gone;
+		assert.equal(broker.list().length, 0, "hook muerto: petición retirada");
+		await new Promise((r) => real.close(r));
+
+		// otro programa ocupa el puerto: nada de lo que conteste aprueba
+		let answer: (nonce: string, body: string) => string = () => "";
+		let calls = 0;
+		const fake = http.createServer((req, res) => {
+			let body = "";
+			req.on("data", (c: Buffer) => (body += c.toString()));
+			req.on("end", () => {
+				calls += 1;
+				res.end(answer(String(req.headers["x-claude-deck-nonce"]), body));
+			});
+		});
+		await new Promise<void>((r) => fake.listen(askPort, "127.0.0.1", r));
+		const old = signApproval(key, "0".repeat(32), payload.trimEnd());
+		const attacks: [string, typeof answer][] = [
+			["JSON de permitir", () => JSON.stringify(ALLOW)],
+			["devolver el nonce", (n) => n + n],
+			["otra clave", (n, b) => signApproval("0".repeat(64), n, b)],
+			["firma repetida", () => old],
+			["firma de otra petición", (n) => signApproval(key, n, "otra")],
+			["vacía", () => ""],
+		];
+		for (const [name, fn] of attacks) {
+			answer = fn;
+			assert.equal((await runNotifier(scriptPath, "ask", payload)).stdout, "", `suplantación aceptada: ${name}`);
+		}
+		assert.equal(calls, attacks.length, "todas llegaron al servidor falso");
+		answer = (n, b) => signApproval(key, n, b);
+		assert.deepEqual(JSON.parse((await runNotifier(scriptPath, "ask", payload)).stdout), ALLOW, "control: la firma correcta sí vale");
+		await fs.rm(keyFile);
+		assert.equal((await runNotifier(scriptPath, "ask", payload)).stdout, "", "sin clave, decides en Claude Code");
+		assert.equal(await syncNotifierPort(askPort), false);
+		assert.ok(await readApprovalKey(hooksDir), "al arrancar, el plugin repone la clave");
+		await new Promise((r) => fake.close(r));
+		await uninstallHooks();
+		await assert.rejects(fs.access(keyFile), "desinstalar borra la clave");
+		await fs.rm(home, { recursive: true, force: true });
+		console.log(`   ✓ solo aprueba el plugin; ${attacks.length} suplantaciones rechazadas`);
+	}
+
 	console.log("4. render de caras");
 	const out = path.join("test", "out");
 	await fs.mkdir(out, { recursive: true });
 	const now = Date.now();
 	const mk = (over: Partial<Session>): Session => ({ id: "x", project: "web-app-frontend", cwd: "", state: "idle", detail: "", since: now - 222_000, lastEvent: now, slot: 1, turns: 1, agents: new Set(), tasks: new Map(), stoppedAt: 0, ...over });
-	const perm = (tool: string, what: string): PendingPermission => ({ id: "p", sessionId: "x", project: "web-app", tool, pages: paginate(what), askedAt: now });
+	const perm = (tool: string, what: string): PendingPermission => ({ id: "p", sessionId: "x", project: "web-app", tool, pages: paginate(what), reviewInClaude: tool === "Edit", askedAt: now });
 	const faces: Record<string, string> = {
 		"s-idle": renderSession(mk({ state: "idle" }), 0),
 		"s-working": renderSession(mk({ state: "working", detail: "Bash" }), 1),

@@ -1,7 +1,7 @@
 {
     "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
     "Name": "Claude Deck",
-    "Version": "1.5.1.0",
+    "Version": "1.5.2.0",
     "Author": "Aldo Macias",
     "URL": "https://github.com/aldomacias/streamdeck-claude-plugin",
     "Description": "Estado en vivo de tus sesiones de Claude Code (vía hooks) y medidores de uso de Claude en las teclas.",

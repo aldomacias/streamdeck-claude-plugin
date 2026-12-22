@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { ensureApprovalKey, KEY_NAME } from "./approval-key.js";
 import { DEFAULT_PORT } from "./server.js";
 
 export const NOTIFIER_NAME = "claude-deck-notify.sh";
@@ -13,10 +14,8 @@ export function notifierScript(port: number): string {
 # Generado por el plugin claude-deck. Nunca bloquea: envía en segundo plano y siempre sale con 0.
 PORT="\${CLAUDE_DECK_PORT:-${port}}"
 HINT="\${1:-}"
-if [ "$HINT" != "ask" ]; then
-  PAYLOAD="$(cat 2>/dev/null)"
-  [ -z "$PAYLOAD" ] && exit 0
-fi
+PAYLOAD="$(cat 2>/dev/null)"
+[ -z "$PAYLOAD" ] && exit 0
 # Dónde corre la sesión, para que la tecla te lleve a ella. Solo caracteres seguros para la URL.
 q() { printf %s "$1" | tr -cd 'A-Za-z0-9._:/-'; }
 TTY=""
@@ -34,12 +33,27 @@ QS="hint=$(q "$HINT")&entry=$(q "$CLAUDE_CODE_ENTRYPOINT")&bundle=$(q "$__CFBund
 if [ "$HINT" = "ask" ]; then
   # Permiso: espera a que decidas en el deck. El diálogo de Claude Code sale a la vez y gana quien conteste
   # antes. Sin plugin, o con la función apagada, no imprime nada y decides en Claude Code como siempre.
-  exec 3<&0
-  curl -sf --connect-timeout 1 --max-time 580 -X POST "http://127.0.0.1:\${PORT}/permission?\${QS}" \\
-    -H 'Content-Type: application/json' -H 'Expect:' --data-binary @- <&3 2>/dev/null &
+  # Cualquier programa puede escuchar en ese puerto: solo vale la respuesta firmada con la clave local para
+  # esta petición exacta. La clave nunca se envía ni aparece en los argumentos de un proceso.
+  SIGNED="$(printf '%s' "$PAYLOAD" | /usr/bin/perl -MDigest::SHA=hmac_sha256_hex -e '
+    open(my $k, "<", $ARGV[0]) or exit 1; my $key = <$k>; $key =~ s/\\s+$//; $key =~ /^[0-9a-f]{64}$/ or exit 1;
+    open(my $r, "<:raw", "/dev/urandom") or exit 1; read($r, my $n, 16) == 16 or exit 1; $n = unpack("H*", $n);
+    binmode STDIN; local $/; my $body = <STDIN>;
+    print "$n ", hmac_sha256_hex("claude-deck allow\\n$n\\n$body", $key);
+  ' "$(dirname "$0")/${KEY_NAME}" 2>/dev/null)"
+  NONCE="\${SIGNED%% *}"
+  EXPECTED="\${SIGNED#* }"
+  [ "\${#NONCE}" -eq 32 ] && [ "\${#EXPECTED}" -eq 64 ] || exit 0
+  ANSWER="$(mktemp 2>/dev/null)" || exit 0
+  printf '%s' "$PAYLOAD" | curl -sf --connect-timeout 1 --max-time 580 --max-filesize 1024 -o "$ANSWER" -X POST "http://127.0.0.1:\${PORT}/permission?\${QS}" \\
+    -H 'Content-Type: application/json' -H "X-Claude-Deck-Nonce: $NONCE" -H 'Expect:' --data-binary @- 2>/dev/null &
   C=$!
-  trap 'kill $C 2>/dev/null; exit 0' TERM INT HUP
+  trap 'kill $C 2>/dev/null; rm -f "$ANSWER"; exit 0' TERM INT HUP
   wait $C
+  GOT="$(head -c 64 "$ANSWER" 2>/dev/null)"
+  rm -f "$ANSWER"
+  # La decisión la escribe este script, nunca el servidor: solo "permitir", solo esta vez.
+  [ "$GOT" = "$EXPECTED" ] && printf '%s' '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'
   exit 0
 fi
 # Por stdin (sin límite de tamaño de argumentos) y en su propio grupo de procesos: con "claude -p", Claude
@@ -152,6 +166,7 @@ export async function installHooks(port = DEFAULT_PORT): Promise<InstallResult> 
 	const scriptPath = path.join(dir, "hooks", NOTIFIER_NAME);
 
 	await fs.mkdir(path.dirname(scriptPath), { recursive: true });
+	await ensureApprovalKey(path.dirname(scriptPath));
 	await fs.writeFile(scriptPath, notifierScript(port), { encoding: "utf8", mode: 0o755 });
 	await fs.chmod(scriptPath, 0o755);
 
@@ -182,6 +197,7 @@ export async function syncNotifierPort(port: number): Promise<boolean> {
 	} catch {
 		return false; // no instalado: no creamos nada
 	}
+	await ensureApprovalKey(path.dirname(scriptPath));
 	const next = notifierScript(port);
 	if (current === next) return false;
 	// Escribe aparte y renombra: un hook que arranque a la mitad nunca ve el script a medias.
@@ -199,11 +215,8 @@ export async function uninstallHooks(): Promise<InstallResult> {
 	const current = await readSettings(settingsPath);
 	const cleaned = stripOurs(current);
 	const backupPath = await writeSettings(settingsPath, cleaned);
-	try {
-		await fs.unlink(scriptPath);
-	} catch {
-		// ya no estaba
-	}
+	await fs.rm(scriptPath, { force: true });
+	await fs.rm(path.join(dir, "hooks", KEY_NAME), { force: true });
 	return { ok: true, message: `Hooks de claude-deck eliminados de ${settingsPath}.`, settingsPath, scriptPath, backupPath };
 }
 

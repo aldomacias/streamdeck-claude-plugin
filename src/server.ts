@@ -1,4 +1,5 @@
 import http from "node:http";
+import { signApproval, validNonce } from "./approval-key.js";
 import type { PermissionBroker } from "./permissions.js";
 import type { ClientInfo, HookEvent, SessionRegistry } from "./sessions.js";
 
@@ -42,7 +43,7 @@ export function parsePort(value: unknown): number {
 /**
  * Receptor local de los hooks de Claude Code. Solo escucha en 127.0.0.1.
  *   POST /event?hint=<needs_you|idle>  ← JSON del hook (stdin) reenviado por claude-deck-notify.sh
- *   POST /permission                    ← PermissionRequest: la respuesta espera a que decidas en una tecla
+ *   POST /permission                    ← PermissionRequest: la respuesta espera a que decidas en una tecla y va firmada
  *   GET  /sessions                      ← estado actual (para depurar)
  *   GET  /events                        ← últimos 300 eventos recibidos y el estado que dejaron (para depurar)
  *   GET  /health
@@ -57,6 +58,7 @@ export function startHookServer(
 	logger: Logger,
 	onStatus: (status: ServerStatus) => void,
 	broker?: PermissionBroker,
+	approvalKey: () => Promise<string | undefined> = async () => undefined,
 ): http.Server {
 	const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
 	const server = http.createServer((req, res) => {
@@ -102,10 +104,11 @@ export function startHookServer(
 					req.destroy();
 				}
 			});
-			req.on("end", () => {
+			req.on("end", async () => {
 				if (tooBig) return;
 				try {
-					const body = Buffer.concat(chunks).toString("utf8");
+					const raw = Buffer.concat(chunks);
+					const body = raw.toString("utf8");
 					const ev = (body.trim() ? JSON.parse(body) : {}) as HookEvent;
 					// hint y origen solo vienen de la URL (saneada por el notificador), nunca del cuerpo.
 					delete ev.hint;
@@ -117,9 +120,13 @@ export function startHookServer(
 					broker?.observe(ev);
 					registry.apply(ev);
 					if (url.pathname === "/permission" && ev.hook_event_name === "PermissionRequest") {
-						const cancel = broker?.ask(ev, (decision) => {
+						// Sin firma posible, el notificador descartaría la respuesta: mejor no ofrecer la tecla.
+						const nonce = req.headers["x-claude-deck-nonce"];
+						const key = validNonce(nonce) ? await approvalKey() : undefined;
+						if (res.destroyed) return;
+						const cancel = key && validNonce(nonce) && broker?.ask(ev, (approved) => {
 							if (res.destroyed || res.writableEnded) return;
-							if (decision) res.writeHead(200, { "Content-Type": "application/json" }).end(decision);
+							if (approved) res.writeHead(200, { "Content-Type": "text/plain" }).end(signApproval(key, nonce, raw));
 							else res.writeHead(204).end();
 						});
 						if (cancel) {

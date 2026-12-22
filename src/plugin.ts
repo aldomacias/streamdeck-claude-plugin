@@ -1,8 +1,10 @@
 import type http from "node:http";
+import path from "node:path";
 import streamDeck from "@elgato/streamdeck";
 import { SessionAction } from "./actions/session.js";
 import { UsageAction } from "./actions/usage.js";
-import { syncNotifierPort } from "./hooks-install.js";
+import { readApprovalKey } from "./approval-key.js";
+import { claudeDir, syncNotifierPort } from "./hooks-install.js";
 import { PermissionBroker } from "./permissions.js";
 import { parsePort, startHookServer } from "./server.js";
 import { SessionRegistry } from "./sessions.js";
@@ -50,7 +52,7 @@ function listen(port: number): void {
 				},
 				(err: Error) => streamDeck.logger.warn(`No se pudo actualizar el notificador: ${err.message}`),
 			);
-		}, broker);
+		}, broker, () => readApprovalKey(path.join(claudeDir(), "hooks")));
 	};
 	if (!prev) {
 		start();
